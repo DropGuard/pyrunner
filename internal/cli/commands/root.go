@@ -67,6 +67,7 @@ func init() {
 		newRunCmd(),
 		newKillCmd(),
 		newLogsCmd(),
+		newDirCmd(),
 		newEditCmd(),
 		newInstallCmd(),
 		newUninstallCmd(),
