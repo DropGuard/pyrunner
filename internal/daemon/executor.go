@@ -286,7 +286,16 @@ func (e *Executor) ExecuteJob(job *db.Job, trigger TriggerType) {
 	// Finalize
 	nextRun := e.calcNextRun(job, trigger.advancesNextRun(), startTime)
 	duration := time.Since(startTime).Seconds()
-	if err := e.repo.Finalize(job.ID, exitCode, nextRun, db.JobStatusIdle); err != nil {
+	// A non-zero exit leaves the row in the failed status (not idle), so the
+	// task list shows the failure in red until the next run — the exit code
+	// column alone was too easy to miss. Nothing branches on failed vs idle
+	// (the duplicate-execution guard only excludes running), so this is purely
+	// a presentation-of-truth change.
+	finalStatus := db.JobStatusIdle
+	if exitCode != 0 {
+		finalStatus = db.JobStatusFailed
+	}
+	if err := e.repo.Finalize(job.ID, exitCode, nextRun, finalStatus); err != nil {
 		// A failed Finalize leaves the row "running" until the next daemon
 		// start reaps it — surface it loudly, since every further trigger of
 		// this job is rejected while the row looks busy.
