@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -45,7 +46,7 @@ func addLocal(name, script, cron string) error {
 	if err != nil {
 		return err
 	}
-	printSuccess(fmt.Sprintf("Task '%s' added (next run: %v)", name, result["next_run_time"]))
+	printSuccess(fmt.Sprintf("Task '%s' added (next run: %s)", name, nextRunLabel(result)))
 	return nil
 }
 
@@ -97,6 +98,16 @@ func addRemote(url, cron string) error {
 		os.RemoveAll(repoDir)
 		return err
 	}
-	printSuccess(fmt.Sprintf("Task '%s' added from %s (next run: %v)", name, url, result["next_run_time"]))
+	printSuccess(fmt.Sprintf("Task '%s' added from %s (next run: %s)", name, url, nextRunLabel(result)))
 	return nil
+}
+
+// nextRunLabel renders the daemon's next_run_time field (a float64 ms epoch
+// once decoded from JSON) as a human string — the raw value used to print as
+// scientific notation ("1.7958384e+12").
+func nextRunLabel(result map[string]interface{}) string {
+	if nrt, ok := result["next_run_time"].(float64); ok && nrt > 0 {
+		return relFuture(int64(nrt), time.Now())
+	}
+	return "-"
 }

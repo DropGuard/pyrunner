@@ -5,10 +5,12 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/term"
 )
 
 var lookPath = exec.LookPath
@@ -64,6 +66,26 @@ func cloneRepo(url, destDir string) error {
 		return fmt.Errorf("git clone failed: %w", err)
 	}
 	return nil
+}
+
+// terminalWidth reports the terminal's usable width and whether width
+// adaptation should happen at all. COLUMNS wins (explicit override — and what
+// tests use); a real TTY is queried via ioctl. Anything else (pipes, file
+// redirects) returns ok=false: output not going to a terminal never wraps,
+// so the caller should render every column rather than silently drop data.
+func terminalWidth() (width int, ok bool) {
+	if c := os.Getenv("COLUMNS"); c != "" {
+		if n, err := strconv.Atoi(c); err == nil && n > 0 {
+			return n, true
+		}
+	}
+	fd := os.Stdout.Fd()
+	if term.IsTerminal(fd) {
+		if w, _, err := term.GetSize(fd); err == nil && w > 0 {
+			return w, true
+		}
+	}
+	return 0, false
 }
 
 // Color styles
