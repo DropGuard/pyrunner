@@ -14,6 +14,7 @@ import (
 	"github.com/DropGuard/pyrunner/internal/config"
 	"github.com/DropGuard/pyrunner/internal/daemon"
 	"github.com/DropGuard/pyrunner/internal/db"
+	"github.com/DropGuard/pyrunner/internal/notify"
 	"github.com/DropGuard/pyrunner/internal/process"
 	"github.com/DropGuard/pyrunner/internal/singleton"
 )
@@ -152,7 +153,7 @@ func run() int {
 	cleanupStaleRunningJobs(repo, realProcessKiller{})
 
 	scheduler := daemon.NewCronJobManager()
-	executor := daemon.NewExecutor(repo, cfg)
+	executor := daemon.NewExecutor(repo, cfg, notify.Desktop())
 
 	// Load and schedule existing jobs
 	jobs, err := repo.GetAll()

@@ -31,7 +31,7 @@ func TestDaemonIntegration(t *testing.T) {
 	require.NoError(t, repo.CleanupStaleJobs())
 
 	scheduler := daemon.NewCronJobManager()
-	executor := daemon.NewExecutor(repo, cfg)
+	executor := daemon.NewExecutor(repo, cfg, &recordingNotifier{})
 
 	os.Remove(cfg.DaemonIpcPath)
 	listener, err := net.Listen("unix", cfg.DaemonIpcPath)

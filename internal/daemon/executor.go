@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/DropGuard/pyrunner/internal/db"
+	"github.com/DropGuard/pyrunner/internal/notify"
 	"github.com/DropGuard/pyrunner/internal/process"
 )
 
@@ -26,6 +27,8 @@ type Executor struct {
 		GetLogsDir() string
 		GetDefaultTimeout() int
 	}
+	notifier       notify.Notifier
+	notifyWarnOnce sync.Once
 }
 
 // TriggerType identifies why a job is being executed. It drives two things:
@@ -67,8 +70,8 @@ func (t TriggerType) advancesNextRun() bool {
 func NewExecutor(repo *db.Repository, cfg interface {
 	GetLogsDir() string
 	GetDefaultTimeout() int
-}) *Executor {
-	return &Executor{repo: repo, config: cfg}
+}, notifier notify.Notifier) *Executor {
+	return &Executor{repo: repo, config: cfg, notifier: notifier}
 }
 
 func (e *Executor) ExecuteJob(job *db.Job, trigger TriggerType) {
@@ -175,15 +178,18 @@ func (e *Executor) ExecuteJob(job *db.Job, trigger TriggerType) {
 		fmt.Printf("Failed to spawn job %s: %v\n", job.Name, err)
 		nextRun := e.calcNextRun(job, trigger.advancesNextRun(), startTime)
 		status := db.JobStatusFailed
+		reason := fmt.Sprintf("failed to spawn: %v", err)
 		if errors.Is(err, process.ErrScriptNotFound) {
 			// Distinguish "the configured entrypoint is gone" from a generic
 			// spawn failure so the task list can show the actionable state.
 			status = db.JobStatusMissingScript
+			reason = "script not found"
 		}
 		if err := e.repo.Finalize(job.ID, -1, nextRun, status); err != nil {
 			fmt.Printf("Job %s: failed to finalize: %v\n", job.Name, err)
 		}
 		writeLog(fmt.Sprintf("\nERROR: Failed to spawn: %v\n", err))
+		e.notifyFailure(job.Name, reason)
 		return
 	}
 
@@ -302,6 +308,26 @@ func (e *Executor) ExecuteJob(job *db.Job, trigger TriggerType) {
 		fmt.Printf("Job %s completed successfully.\n", job.Name)
 	} else {
 		fmt.Printf("Job %s failed with exit code %d.\n", job.Name, exitCode)
+		// Runs killed by the timeout land here too — the killed process
+		// reports a non-zero exit code, which is exactly the failure a user
+		// wants to know about.
+		e.notifyFailure(job.Name, fmt.Sprintf("exit code %d", exitCode))
+	}
+}
+
+// notifyFailure posts a desktop notification for a failed run. It is
+// best-effort end to end: the notifier bounds its own attempt, and a backend
+// that cannot deliver (headless machine, no notify-send) is reported once on
+// the daemon log and then silenced — the notification never delays or
+// influences the run's recorded status.
+func (e *Executor) notifyFailure(jobName, reason string) {
+	if e.notifier == nil {
+		return
+	}
+	if err := e.notifier.NotifyFailure(jobName, reason); err != nil {
+		e.notifyWarnOnce.Do(func() {
+			fmt.Printf("Desktop notification failed (further warnings suppressed): %v\n", err)
+		})
 	}
 }
 
