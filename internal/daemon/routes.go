@@ -217,7 +217,7 @@ func (s *Server) handleAddJob(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, apperrors.ErrInternal, "task added but could not be loaded: "+err.Error())
 		return
 	}
-	if err := s.scheduler.Schedule(req.Name, req.Cron, func() {
+	if err := s.scheduler.ScheduleAt(req.Name, req.Cron, time.UnixMilli(job.NextRunTime), func() {
 		s.executor.ExecuteJob(job, TriggerScheduled)
 	}); err != nil {
 		// The cron was validated above with the same parser options, so this
@@ -285,7 +285,7 @@ func (s *Server) handleEditJob(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, apperrors.ErrInternal, "task updated but could not be reloaded: "+err.Error())
 		return
 	}
-	if err := s.scheduler.Schedule(updated.Name, updated.Cron, func() {
+	if err := s.scheduler.ScheduleAt(updated.Name, updated.Cron, time.UnixMilli(updated.NextRunTime), func() {
 		s.executor.ExecuteJob(updated, TriggerScheduled)
 	}); err != nil {
 		writeErr(w, 500, apperrors.ErrInternal, "task updated but could not be re-scheduled: "+err.Error())

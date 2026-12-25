@@ -163,14 +163,19 @@ func run() int {
 	}
 
 	// Catch up missed jobs (compensation for time the daemon was down).
-	catchUpMissedJobs(repo, executor, time.Now())
+	startup := time.Now()
+	catchUpMissedJobs(repo, executor, startup)
 
 	for _, job := range jobs {
 		job := job // capture
 		// Schedule all jobs. A stored cron that fails to parse must not fail
 		// silently — the daemon would report the job as scheduled while it
 		// never fires.
-		if err := scheduler.Schedule(job.Name, job.Cron, func() {
+		first := time.UnixMilli(job.NextRunTime)
+		if !first.After(startup) {
+			first = time.Time{}
+		}
+		if err := scheduler.ScheduleAt(job.Name, job.Cron, first, func() {
 			executor.ExecuteJob(&job, daemon.TriggerScheduled)
 		}); err != nil {
 			fmt.Fprintf(os.Stderr, "Failed to schedule job %s (cron %q): %v\n", job.Name, job.Cron, err)

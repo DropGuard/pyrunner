@@ -176,6 +176,13 @@ Private repositories use your machine's Git credential helper (e.g. `gh auth set
 **Does `pyrunner run` shift the schedule?**
 No — manual runs are fire-and-forget; the next cron occurrence is untouched.
 
+**What happens when my computer sleeps?**
+PyRunner cannot run scripts while the computer is asleep. While the daemon is
+running, it checks the current clock every second: waking before a task is due
+keeps its original schedule, and waking after it is due runs it once, then
+continues with the next future occurrence. Several missed occurrences are
+combined into one run. Overdue tasks are also run once when the daemon starts.
+
 **Where does state live?**
 Everything is under `~/.pyrunner/`: `bin/`, `logs/`, `repos/`, `daemon.sock`, `jobs.sqlite`. The directory is created with mode `0700`.
 

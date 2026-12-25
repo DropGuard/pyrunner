@@ -3,19 +3,32 @@ package daemon
 import (
 	"fmt"
 	"log"
-	"os"
 	"sync"
 	"time"
 
 	"github.com/robfig/cron/v3"
 )
 
-// CronJobManager manages active cron schedules for jobs.
+// scheduleCheckInterval bounds the delay after resume or a wall-clock change.
+// Long Go timers pause during suspend on some platforms, so waiting for the
+// whole interval until the next cron slot can delay a job by hours.
+const scheduleCheckInterval = time.Second
+
+type scheduledJob struct {
+	schedule cron.Schedule
+	next     time.Time
+	job      cron.Job
+}
+
+// CronJobManager manages cron schedules using periodic wall-clock checks.
 type CronJobManager struct {
 	mu         sync.Mutex
-	activeJobs map[string]*cron.Cron
+	activeJobs map[string]*scheduledJob
 	parser     cron.Parser
-	recoverOpt cron.Option
+	wrapJob    cron.JobWrapper
+	now        func() time.Time
+	stop       chan struct{}
+	stopped    chan struct{}
 }
 
 func NewCronJobManager() *CronJobManager {
@@ -23,52 +36,100 @@ func NewCronJobManager() *CronJobManager {
 	// of an unrecovered goroutine panic that would crash the whole daemon.
 	// A scheduler daemon is expected to survive a bad run and keep the rest
 	// of the schedule going.
-	logger := cron.PrintfLogger(log.New(os.Stderr, "[pyrunnerd] ", log.LstdFlags))
+	logger := cron.PrintfLogger(log.Default())
 	return &CronJobManager{
-		activeJobs: make(map[string]*cron.Cron),
+		activeJobs: make(map[string]*scheduledJob),
 		parser:     cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow),
-		recoverOpt: cron.WithChain(cron.Recover(logger)),
+		wrapJob:    cron.Recover(logger),
+		now:        time.Now,
 	}
 }
 
 // Schedule registers a cron job. If a job with the same name already exists,
-// it is unscheduled first.
+// it is replaced only after the new expression has been validated.
 func (m *CronJobManager) Schedule(name, expr string, fn func()) error {
+	return m.ScheduleAt(name, expr, time.Time{}, fn)
+}
+
+// ScheduleAt keeps the persisted first slot even if registration crosses its
+// deadline or a script-only edit occurs before the next clock check.
+func (m *CronJobManager) ScheduleAt(name, expr string, first time.Time, fn func()) error {
+	schedule, err := m.parser.Parse(expr)
+	if err != nil {
+		return fmt.Errorf("invalid cron %q: %w", expr, err)
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	m.unscheduleLocked(name)
-
-	c := cron.New(cron.WithParser(m.parser), m.recoverOpt)
-	if _, err := c.AddFunc(expr, fn); err != nil {
-		return fmt.Errorf("invalid cron %q: %w", expr, err)
+	if first.IsZero() {
+		first = schedule.Next(m.now())
 	}
-	c.Start()
-	m.activeJobs[name] = c
+	m.activeJobs[name] = &scheduledJob{
+		schedule: schedule,
+		next:     first,
+		job:      m.wrapJob(cron.FuncJob(fn)),
+	}
+	if m.stop == nil {
+		m.stop = make(chan struct{})
+		m.stopped = make(chan struct{})
+		go m.run(m.stop, m.stopped)
+	}
 	return nil
 }
 
-// Unschedule stops and removes a cron job by name.
-func (m *CronJobManager) Unschedule(name string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.unscheduleLocked(name)
-}
-
-func (m *CronJobManager) unscheduleLocked(name string) {
-	if c, ok := m.activeJobs[name]; ok {
-		c.Stop()
-		delete(m.activeJobs, name)
+// run uses ticks only as wake-up signals. The timestamp delivered by a ticker
+// may be stale after a suspended or busy process resumes; always read the
+// current wall clock instead of counting ticks or using the tick timestamp.
+func (m *CronJobManager) run(stop, stopped chan struct{}) {
+	ticker := time.NewTicker(scheduleCheckInterval)
+	defer ticker.Stop()
+	defer close(stopped)
+	for {
+		select {
+		case <-stop:
+			return
+		case <-ticker.C:
+			m.runDue(m.now())
+		}
 	}
 }
 
-// StopAll stops all active cron jobs.
-func (m *CronJobManager) StopAll() {
+func (m *CronJobManager) runDue(now time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for name, c := range m.activeJobs {
-		c.Stop()
-		delete(m.activeJobs, name)
+	for _, entry := range m.activeJobs {
+		if entry.next.IsZero() || entry.next.After(now) {
+			continue
+		}
+		// Consume the slot before dispatch, even if the callback is still
+		// starting or running at the next check. Multiple missed occurrences
+		// are coalesced into one run, followed by the next future occurrence.
+		entry.next = entry.schedule.Next(now)
+		go entry.job.Run()
+	}
+}
+
+// Unschedule removes a cron job by name. Already-dispatched runs may finish.
+func (m *CronJobManager) Unschedule(name string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.activeJobs, name)
+}
+
+// StopAll clears all schedules and waits for the polling loop to stop, without
+// waiting for already-dispatched runs. A later Schedule starts a new loop.
+func (m *CronJobManager) StopAll() {
+	m.mu.Lock()
+	clear(m.activeJobs)
+	stopped := m.stopped
+	if m.stop != nil {
+		close(m.stop)
+		m.stop = nil
+	}
+	m.mu.Unlock()
+	if stopped != nil {
+		<-stopped
 	}
 }
 
@@ -79,5 +140,9 @@ func CalculateNextRun(expr string, baseTime time.Time) (time.Time, error) {
 	if err != nil {
 		return time.Time{}, fmt.Errorf("parse cron %q: %w", expr, err)
 	}
-	return schedule.Next(baseTime), nil
+	next := schedule.Next(baseTime)
+	if next.IsZero() {
+		return time.Time{}, fmt.Errorf("cron %q has no future occurrence", expr)
+	}
+	return next, nil
 }
