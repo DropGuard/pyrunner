@@ -118,6 +118,14 @@ func TestDaemonRunToCompletion(t *testing.T) {
 		}
 		collect.Errorf("run-job not found in job list")
 	}, 10*time.Second, 200*time.Millisecond, "job should finish with exit 0 and expected log output")
+	runs, err := testClient.History("run-job", 1)
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	require.Equal(t, "Manual", runs[0].Trigger)
+	require.Equal(t, "success", runs[0].Status)
+	require.NotNil(t, runs[0].FinishedAt)
+	require.Nil(t, runs[0].ScheduledAt)
+
 	// An acknowledged manual run must already be protected from removal.
 	require.NoError(t, os.WriteFile(filepath.Join(fakeBin, "uv"), []byte("#!/bin/sh\nexec sleep 30\n"), 0700))
 	t.Cleanup(func() { require.NoError(t, executor.Shutdown()) })
@@ -125,4 +133,8 @@ func TestDaemonRunToCompletion(t *testing.T) {
 	require.ErrorContains(t, testClient.RemoveJob("run-job"), "ALREADY_RUNNING")
 	require.NoError(t, testClient.KillJob("run-job"))
 	require.NoError(t, testClient.RemoveJob("run-job"))
+	runs, err = testClient.History("run-job", 1)
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	require.Equal(t, "cancelled", runs[0].Reason)
 }

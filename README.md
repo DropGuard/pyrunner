@@ -76,6 +76,7 @@ pyrunner add owner/repo "*/30 * * * *"
 pyrunner list                # show all tasks with status & next run
 pyrunner run my-task         # trigger now (without advancing the schedule)
 pyrunner logs my-task -n 50  # tail the last 50 lines
+pyrunner history my-task     # planned and actual start times, delays and outcomes
 
 pyrunner install             # deploy + register as a system service
 pyrunner uninstall -w        # remove the service and wipe all data
@@ -98,6 +99,7 @@ pyrunner uninstall -w        # remove the service and wipe all data
 | ✅ `list` *(`ls`)* | List tasks with status and next run time. |
 | ✅ `run [name]` | Trigger now (all idle tasks if `name` omitted). Does **not** advance the schedule. |
 | ✅ `logs [name] -n <lines>` | Show logs — last execution of every task if `name` omitted. |
+| ✅ `history <name> [-n count]` | Show recent runs by task name (default 20, maximum 1000), including skipped and interrupted attempts. |
 | ✅ `remove <name>` *(`rm`)* | Delete a task. Stop a running task with `pyrunner kill <name>` first. |
 
 ### Service lifecycle
@@ -181,6 +183,10 @@ use direct startup. Login autostart still uses the platform registration.
 `~/.pyrunner/logs/<task-name>.log` (rotates to `.log.old` at 5 MiB). View with `pyrunner logs <name>`.
 
 Daemon diagnostics go to `~/.pyrunner/daemon.log` with one rotated backup at 5 MiB.
+`pyrunner history <name>` reads execution records collected since the upgrade.
+A scheduled slot is consumed when claimed. If the daemon crashes before the
+result is saved, restart marks the attempt interrupted and keeps the next
+scheduled time. Inspect the script log before manually retrying such an attempt.
 
 **Does `pyrunner run` shift the schedule?**
 No — manual runs are fire-and-forget; the next cron occurrence is untouched.

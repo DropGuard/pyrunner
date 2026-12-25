@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/DropGuard/pyrunner/internal/db"
 	apperrors "github.com/DropGuard/pyrunner/internal/errors"
 )
 
@@ -208,4 +209,11 @@ func (c *Client) GetAllLogs() (map[string]string, error) {
 func (c *Client) Shutdown() error {
 	_, err := c.do("POST", "/api/v1/daemon/shutdown", nil)
 	return err
+}
+
+func (c *Client) History(name string, limit int) ([]db.Run, error) {
+	var runs []db.Run
+	path := fmt.Sprintf("/api/v1/jobs/%s/runs?limit=%d", url.PathEscape(name), limit)
+	_, err := c.request(context.Background(), "GET", path, nil, &runs)
+	return runs, err
 }

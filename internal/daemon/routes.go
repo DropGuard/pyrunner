@@ -73,6 +73,7 @@ func (s *Server) Router() http.Handler {
 			r.Post("/{name}/run", s.handleRunJob)
 			r.Post("/{name}/kill", s.handleKillJob)
 			r.Get("/{name}/logs", s.handleGetJobLogs)
+			r.Get("/{name}/runs", s.handleGetRuns)
 		})
 
 		r.Get("/logs", s.handleGetAllLogs)
@@ -350,6 +351,24 @@ func (s *Server) handleKillJob(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleKillAll(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, map[string]int{"killed": s.executor.CancelAll()})
+}
+
+func (s *Server) handleGetRuns(w http.ResponseWriter, r *http.Request) {
+	limit := 20
+	if value := r.URL.Query().Get("limit"); value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil || parsed < 1 || parsed > 1000 {
+			writeErr(w, 400, apperrors.ErrValidation, "limit must be between 1 and 1000")
+			return
+		}
+		limit = parsed
+	}
+	runs, err := s.repo.GetRuns(chi.URLParam(r, "name"), limit)
+	if err != nil {
+		writeErr(w, 500, apperrors.ErrInternal, err.Error())
+		return
+	}
+	writeOK(w, runs)
 }
 
 func (s *Server) handleGetJobLogs(w http.ResponseWriter, r *http.Request) {
