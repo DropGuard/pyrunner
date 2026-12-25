@@ -137,6 +137,21 @@ func run() int {
 	}
 	defer database.Close()
 
+	// Start HTTP server on the Unix socket (clean stale socket file first).
+	os.Remove(cfg.DaemonIpcPath)
+	listener, err := net.Listen("unix", cfg.DaemonIpcPath)
+	if err != nil {
+		log.Printf("Failed to listen on socket: %v\n", err)
+		return 1
+	}
+	defer os.Remove(cfg.DaemonIpcPath)
+	defer listener.Close()
+	if err := secureSocket(cfg.DaemonIpcPath); err != nil {
+		listener.Close()
+		log.Printf("Failed to secure socket: %v\n", err)
+		return 1
+	}
+
 	repo := db.NewRepository(database)
 
 	// Reap orphaned process trees from a previous crash, then reset their DB
@@ -177,16 +192,6 @@ func run() int {
 			log.Printf("Failed to schedule job %s (cron %q): %v\n", job.Name, job.Cron, err)
 		}
 	}
-
-	// Start HTTP server on the Unix socket (clean stale socket file first).
-	os.Remove(cfg.DaemonIpcPath)
-	listener, err := net.Listen("unix", cfg.DaemonIpcPath)
-	if err != nil {
-		log.Printf("Failed to listen on socket: %v\n", err)
-		return 1
-	}
-	defer os.Remove(cfg.DaemonIpcPath)
-	defer listener.Close()
 
 	log.Printf("PyRunner daemon started (pid %d) with %d jobs\n", os.Getpid(), len(jobs))
 

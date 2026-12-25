@@ -1,8 +1,10 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 const DefaultJobTimeout = 600 // seconds (10 minutes)
@@ -70,17 +72,16 @@ func ForTest(baseDir string) *Config {
 // reading them. Editors and uv run as the same user, so they are unaffected
 // by the absence of group/other bits.
 func (c *Config) EnsureEnv() error {
-	if err := os.MkdirAll(c.PyrunnerDir, 0o700); err != nil {
-		return err
-	}
 	// Directory modes are only applied at creation; a directory left loose by
 	// an older version (or a widened one) is tightened back to 0700 here.
-	for _, dir := range []string{c.LogsDir, c.ReposDir} {
+	for _, dir := range []string{c.PyrunnerDir, c.LogsDir, c.ReposDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}
-		if info, err := os.Stat(dir); err == nil && info.Mode().Perm()&0o077 != 0 {
-			_ = os.Chmod(dir, 0o700)
+		if runtime.GOOS != "windows" {
+			if err := os.Chmod(dir, 0o700); err != nil {
+				return fmt.Errorf("secure directory %s: %w", dir, err)
+			}
 		}
 	}
 	if err := os.MkdirAll(c.BinDir, 0o755); err != nil {

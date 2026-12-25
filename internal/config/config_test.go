@@ -72,12 +72,13 @@ func TestEnsureEnvTightensPermissions(t *testing.T) {
 	base := t.TempDir()
 	cfg := ForTest(base)
 
+	require.NoError(t, os.Chmod(base, 0o755))
 	// Pre-create logs/ loose (0755), the shape an older version leaves behind.
 	require.NoError(t, os.MkdirAll(cfg.LogsDir, 0o755))
 
 	require.NoError(t, cfg.EnsureEnv())
 
-	for _, dir := range []string{cfg.LogsDir, cfg.ReposDir} {
+	for _, dir := range []string{base, cfg.LogsDir, cfg.ReposDir} {
 		info, err := os.Stat(dir)
 		require.NoError(t, err)
 		assert.Zero(t, info.Mode().Perm()&0o077, "%s must not be group/other accessible", dir)
