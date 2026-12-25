@@ -17,6 +17,7 @@ import (
 	"github.com/DropGuard/pyrunner/internal/config"
 	"github.com/DropGuard/pyrunner/internal/daemon"
 	"github.com/DropGuard/pyrunner/internal/db"
+	"github.com/DropGuard/pyrunner/internal/logging"
 	"github.com/DropGuard/pyrunner/internal/notify"
 	"github.com/DropGuard/pyrunner/internal/process"
 	"github.com/DropGuard/pyrunner/internal/singleton"
@@ -120,6 +121,7 @@ func run() int {
 		log.Printf("Failed to create directories: %v\n", err)
 		return 1
 	}
+	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 
 	// --- Singleton guard (atomic, before any side effects) ---
 	lock, err := singleton.Acquire(filepath.Join(cfg.PyrunnerDir, "daemon.lock"))
@@ -128,6 +130,15 @@ func run() int {
 		return 1
 	}
 	defer lock.Release()
+
+	file, err := logging.Open(filepath.Join(cfg.PyrunnerDir, "daemon.log"))
+	if err != nil {
+		log.Printf("Open daemon log: %v", err)
+		return 1
+	}
+	defer file.Close()
+	defer log.SetOutput(log.Writer())
+	log.SetOutput(file)
 
 	// Open database
 	database, err := db.Open(cfg.DBPath)

@@ -173,6 +173,8 @@ Private repositories use your machine's Git credential helper (e.g. `gh auth set
 **Where do logs live?**
 `~/.pyrunner/logs/<task-name>.log` (rotates to `.log.old` at 5 MiB). View with `pyrunner logs <name>`.
 
+Daemon diagnostics go to `~/.pyrunner/daemon.log` with one rotated backup at 5 MiB.
+
 **Does `pyrunner run` shift the schedule?**
 No — manual runs are fire-and-forget; the next cron occurrence is untouched.
 
