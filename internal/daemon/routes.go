@@ -22,6 +22,7 @@ import (
 )
 
 type Server struct {
+	editMu    sync.Mutex // keep DB mutations and schedule registration in the same order
 	repo      *db.Repository
 	scheduler *CronJobManager
 	executor  *Executor
@@ -196,6 +197,8 @@ func (s *Server) handleAddJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.editMu.Lock()
+	defer s.editMu.Unlock()
 	if err := s.repo.Add(db.AddJobRequest{
 		Name:       req.Name,
 		ScriptPath: absPath,
@@ -235,9 +238,6 @@ func (s *Server) handleAddJob(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleEditJob(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "name")
-	if s.getJobOrRespond(w, name) == nil {
-		return
-	}
 
 	var body struct {
 		ScriptPath *string `json:"script_path"`
@@ -275,6 +275,11 @@ func (s *Server) handleEditJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	s.editMu.Lock()
+	defer s.editMu.Unlock()
+	if s.getJobOrRespond(w, name) == nil {
+		return
+	}
 	if err := s.repo.Update(name, editReq, nextRun); err != nil {
 		writeErr(w, 500, apperrors.ErrInternal, err.Error())
 		return
@@ -296,10 +301,15 @@ func (s *Server) handleEditJob(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteJob(w http.ResponseWriter, r *http.Request) {
+	s.editMu.Lock()
+	defer s.editMu.Unlock()
 	name := chi.URLParam(r, "name")
-	s.scheduler.Unschedule(name)
 	deleted, err := s.repo.Delete(name)
 	if err != nil {
+		if errors.Is(err, db.ErrJobRunning) {
+			writeErr(w, 409, apperrors.ErrAlreadyRunning, err.Error())
+			return
+		}
 		writeErr(w, 500, apperrors.ErrInternal, err.Error())
 		return
 	}
@@ -307,6 +317,7 @@ func (s *Server) handleDeleteJob(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, apperrors.ErrJobNotFound, "Task '"+name+"' not found")
 		return
 	}
+	s.scheduler.Unschedule(name)
 	writeOK(w, map[string]string{"deleted": name})
 }
 

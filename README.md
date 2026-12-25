@@ -98,7 +98,7 @@ pyrunner uninstall -w        # remove the service and wipe all data
 | ✅ `list` *(`ls`)* | List tasks with status and next run time. |
 | ✅ `run [name]` | Trigger now (all idle tasks if `name` omitted). Does **not** advance the schedule. |
 | ✅ `logs [name] -n <lines>` | Show logs — last execution of every task if `name` omitted. |
-| ✅ `remove <name>` *(`rm`)* | Delete a task. |
+| ✅ `remove <name>` *(`rm`)* | Delete a task. Stop a running task with `pyrunner kill <name>` first. |
 
 ### Service lifecycle
 

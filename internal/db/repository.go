@@ -1,12 +1,16 @@
 package db
 
 import (
+	"database/sql"
+	"errors"
 	"time"
 
 	"github.com/jmoiron/sqlx"
 )
 
-const jobColumns = "id, name, script_path, cron, next_run_time, status, last_run_time, last_exit_code, pid"
+const jobColumns = "id, name, script_path, cron, next_run_time, status, last_run_time, last_exit_code, pid, revision, active_run_id"
+
+var ErrJobRunning = errors.New("task is running; stop it before removing it")
 
 type Repository struct {
 	db *sqlx.DB
@@ -102,6 +106,7 @@ func (r *Repository) Update(name string, data EditJobRequest, nextRunTime *int64
 	if len(sets) == 0 {
 		return nil
 	}
+	sets = append(sets, " revision = revision + 1")
 
 	for i, s := range sets {
 		if i == 0 {
@@ -118,13 +123,22 @@ func (r *Repository) Update(name string, data EditJobRequest, nextRunTime *int64
 }
 
 func (r *Repository) Delete(name string) (bool, error) {
-	result, err := r.db.Exec("DELETE FROM jobs WHERE name = ?", name)
+	result, err := r.db.Exec("DELETE FROM jobs WHERE name = ? AND status != ?", name, JobStatusRunning)
 	if err != nil {
 		return false, err
 	}
 	rows, err := result.RowsAffected()
 	if err != nil {
 		return false, err
+	}
+	if rows == 0 {
+		_, lookupErr := r.GetByName(name)
+		if lookupErr == nil {
+			return false, ErrJobRunning
+		}
+		if !errors.Is(lookupErr, sql.ErrNoRows) {
+			return false, lookupErr
+		}
 	}
 	return rows > 0, nil
 }
@@ -151,6 +165,16 @@ func (r *Repository) UpdatePID(id int64, pid int) error {
 }
 
 func (r *Repository) CleanupStaleJobs() error {
-	_, err := r.db.Exec("UPDATE jobs SET status = ?, pid = NULL WHERE status = ?", JobStatusIdle, JobStatusRunning)
-	return err
+	tx, err := r.db.Beginx()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("UPDATE runs SET status = 'interrupted', reason = 'daemon_restarted', finished_at = ? WHERE status = 'running'", time.Now().UnixMilli()); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("UPDATE jobs SET status = ?, pid = NULL, active_run_id = NULL, last_exit_code = NULL WHERE status = ?", JobStatusIdle, JobStatusRunning); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

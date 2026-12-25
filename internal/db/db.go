@@ -18,16 +18,40 @@ CREATE TABLE IF NOT EXISTS jobs (
 	status TEXT DEFAULT 'idle',
 	last_run_time INTEGER,
 	last_exit_code INTEGER,
-	pid INTEGER
+	pid INTEGER,
+	revision INTEGER NOT NULL DEFAULT 1,
+	active_run_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_next_run ON jobs (next_run_time);
 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs (status);
+CREATE TABLE IF NOT EXISTS runs (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	job_id INTEGER NOT NULL,
+	job_name TEXT NOT NULL,
+	revision INTEGER NOT NULL,
+	trigger_type TEXT NOT NULL,
+	scheduled_at INTEGER,
+	started_at INTEGER NOT NULL,
+	finished_at INTEGER,
+	exit_code INTEGER,
+	status TEXT NOT NULL,
+	reason TEXT NOT NULL DEFAULT '',
+	pid INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_runs_job ON runs (job_name, id DESC);
 `
 
 func Open(path string) (*sqlx.DB, error) {
 	db, err := sqlx.Open("sqlite", path)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	// One writer owns this database. Serializing its transactions also keeps
+	// :memory: databases consistent and avoids read-to-write lock upgrades.
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec("PRAGMA busy_timeout = 3000"); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("set busy timeout: %w", err)
 	}
 
 	if _, err := db.Exec("PRAGMA journal_mode = WAL"); err != nil {
@@ -44,17 +68,21 @@ func Open(path string) (*sqlx.DB, error) {
 		return nil, fmt.Errorf("create schema: %w", err)
 	}
 
-	// Migration: add pid column if missing (for existing databases).
-	// sqlite has no ADD COLUMN IF NOT EXISTS, so probe sqlite_master first —
-	// blindly running ALTER on a schema that already has the column raises
-	// "duplicate column name" and would fail startup.
-	var pidCol int
-	if err := db.QueryRow(
-		"SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name = 'pid'",
-	).Scan(&pidCol); err == nil && pidCol == 0 {
-		if _, err := db.Exec("ALTER TABLE jobs ADD COLUMN pid INTEGER"); err != nil {
+	for _, column := range []struct{ name, definition string }{
+		{"pid", "INTEGER"},
+		{"revision", "INTEGER NOT NULL DEFAULT 1"},
+		{"active_run_id", "INTEGER"},
+	} {
+		var count int
+		if err := db.QueryRow("SELECT COUNT(*) FROM pragma_table_info('jobs') WHERE name = ?", column.name).Scan(&count); err != nil {
 			db.Close()
-			return nil, fmt.Errorf("migrate pid column: %w", err)
+			return nil, fmt.Errorf("inspect migration %s: %w", column.name, err)
+		}
+		if count == 0 {
+			if _, err := db.Exec("ALTER TABLE jobs ADD COLUMN " + column.name + " " + column.definition); err != nil {
+				db.Close()
+				return nil, fmt.Errorf("migrate %s: %w", column.name, err)
+			}
 		}
 	}
 
