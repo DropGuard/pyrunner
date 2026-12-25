@@ -24,7 +24,7 @@ var rootCmd = &cobra.Command{
 	Long:  "PyRunner lets you schedule, manage, and monitor Python tasks using cron expressions.",
 	RunE: func(cmd *cobra.Command, args []string) error {
 		// Default: start daemon
-		return startDaemonBinary(cfg)
+		return startDaemonBinary()
 	},
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
 		// Skip for start/daemon/help commands

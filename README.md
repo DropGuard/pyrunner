@@ -170,6 +170,9 @@ Private repositories use your machine's Git credential helper (e.g. `gh auth set
 
 ## FAQ
 
+**How can I tell if the daemon is running?**
+`start` and `install` wait for the health endpoint. Explicit `stop` waits for cleanup.
+
 **Where do logs live?**
 `~/.pyrunner/logs/<task-name>.log` (rotates to `.log.old` at 5 MiB). View with `pyrunner logs <name>`.
 

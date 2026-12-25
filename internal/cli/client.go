@@ -48,6 +48,10 @@ func NewClient(ipcPath string) *Client {
 }
 
 func (c *Client) do(method, path string, body interface{}) (*apperrors.APIResponse, error) {
+	return c.request(context.Background(), method, path, body, nil)
+}
+
+func (c *Client) request(ctx context.Context, method, path string, body, dest any) (*apperrors.APIResponse, error) {
 	var bodyReader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -57,7 +61,7 @@ func (c *Client) do(method, path string, body interface{}) (*apperrors.APIRespon
 		bodyReader = bytes.NewReader(data)
 	}
 
-	req, err := http.NewRequest(method, c.baseURL+path, bodyReader)
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, bodyReader)
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
 	}
@@ -71,6 +75,9 @@ func (c *Client) do(method, path string, body interface{}) (*apperrors.APIRespon
 		// client timeout exists precisely so a hung daemon surfaces clearly —
 		// reporting it as "not running" would send the user off to start a
 		// second daemon on top of the wedged one.
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		var urlErr *url.Error
 		if errors.As(err, &urlErr) && urlErr.Timeout() {
 			return nil, fmt.Errorf("PyRunner daemon did not respond within %s; it may be hung — try restarting it ('pyrunner stop', or kill the pyrunnerd process)", clientTimeout)
@@ -79,7 +86,7 @@ func (c *Client) do(method, path string, body interface{}) (*apperrors.APIRespon
 	}
 	defer resp.Body.Close()
 
-	var apiResp apperrors.APIResponse
+	apiResp := apperrors.APIResponse{Data: dest}
 	if err := json.NewDecoder(resp.Body).Decode(&apiResp); err != nil {
 		return nil, fmt.Errorf("decode response: %w", err)
 	}
@@ -90,7 +97,11 @@ func (c *Client) do(method, path string, body interface{}) (*apperrors.APIRespon
 }
 
 func (c *Client) Health() (map[string]interface{}, error) {
-	resp, err := c.do("GET", "/api/v1/health", nil)
+	return c.HealthContext(context.Background())
+}
+
+func (c *Client) HealthContext(ctx context.Context) (map[string]interface{}, error) {
+	resp, err := c.request(ctx, "GET", "/api/v1/health", nil, nil)
 	if err != nil {
 		return nil, err
 	}

@@ -18,8 +18,8 @@ func newUninstallCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			// Stop daemon
 			printInfo("Stopping daemon...")
-			if err := client.Shutdown(); err != nil {
-				printWarn("Daemon not running or not responding")
+			if err := stopDaemon(true); err != nil {
+				return err
 			}
 
 			// Disable auto-start

@@ -1,12 +1,17 @@
 package commands
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"time"
 
 	"github.com/spf13/cobra"
+
+	apperrors "github.com/DropGuard/pyrunner/internal/errors"
 )
 
 var hidden bool
@@ -17,7 +22,7 @@ func newStartCmd() *cobra.Command {
 		Short:   "Start the scheduler daemon",
 		Aliases: []string{"daemon"},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return startDaemonBinary(cfg)
+			return startDaemonBinary()
 		},
 	}
 	cmd.Flags().BoolVar(&hidden, "hidden", false, "Start hidden (no output)")
@@ -29,8 +34,8 @@ func newStartCmd() *cobra.Command {
 // alone and reports success — callers that need a fresh daemon (e.g. install
 // after stopping the old one) should ensure the old daemon has exited before
 // calling this.
-func startDaemonBinary(cfg2 interface{ EnsureEnv() error }) error {
-	if err := cfg2.EnsureEnv(); err != nil {
+func startDaemonBinary() error {
+	if err := cfg.EnsureEnv(); err != nil {
 		return fmt.Errorf("create directories: %w", err)
 	}
 
@@ -39,41 +44,55 @@ func startDaemonBinary(cfg2 interface{ EnsureEnv() error }) error {
 		return err
 	}
 
-	// Check if daemon is already running by trying to connect.
-	testClient := client
-	if _, err := testClient.Health(); err == nil {
-		printInfo("Daemon is already running")
+	return startDaemon(daemonPath)
+}
+
+func startDaemon(daemonPath string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	health, err := client.HealthContext(ctx)
+	if err == nil {
+		if health["status"] != "ok" {
+			return fmt.Errorf("daemon is unhealthy")
+		}
+		if !hidden {
+			printInfo("Daemon is already running")
+		}
 		return nil
 	}
-
-	printInfo(fmt.Sprintf("Starting daemon: %s", daemonPath))
-
+	var offline *apperrors.DaemonOfflineError
+	if !errors.As(err, &offline) {
+		return err
+	}
+	if !hidden {
+		printInfo(fmt.Sprintf("Starting daemon: %s", daemonPath))
+	}
 	cmd := exec.Command(daemonPath)
 	cmd.SysProcAttr = getHideWindowAttr()
-
-	// --hidden means "start without any terminal attachment": the autostart
-	// entries (XDG .desktop, macOS LaunchAgent) pass it so a login shell never
-	// sees daemon log lines. Detach the daemon's stdout/stderr to NUL so
-	// writes after the launching terminal closes cannot error or leak into an
-	// unrelated pty. Without --hidden (interactive `pyrunner start`) the
-	// daemon inherits this terminal so its early startup output is visible.
-	if hidden {
-		devNull, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
-		if err != nil {
-			return fmt.Errorf("open %s: %w", os.DevNull, err)
-		}
-		defer devNull.Close()
-		cmd.Stdout = devNull
-		cmd.Stderr = devNull
-	}
-
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start daemon: %w", err)
 	}
-
-	go cmd.Process.Release()
-	printSuccess("Daemon started")
-	return nil
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	logPath := filepath.Join(cfg.PyrunnerDir, "daemon.log")
+	for {
+		probe, stop := context.WithTimeout(ctx, 500*time.Millisecond)
+		data, err := client.HealthContext(probe)
+		stop()
+		if err == nil && data["status"] == "ok" {
+			if !hidden {
+				printSuccess("Daemon started")
+			}
+			return nil
+		}
+		select {
+		case err := <-exited:
+			return fmt.Errorf("daemon exited before becoming ready (%v). See %s", err, logPath)
+		case <-ctx.Done():
+			return fmt.Errorf("daemon did not become ready in 10s. See %s", logPath)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
 }
 
 func locateDaemonBinary() (string, error) {

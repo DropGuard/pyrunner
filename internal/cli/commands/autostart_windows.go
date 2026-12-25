@@ -14,7 +14,7 @@ const regValueName = "PyRunner"
 // registerAutoStart registers the binary to run at login by writing the
 // Windows Run registry key. It uses the default HKCU Run key.
 func registerAutoStart(binaryPath string) error {
-	return writeAutoStart(registry.CURRENT_USER, regKeyPath, regValueName, binaryPath)
+	return writeAutoStart(registry.CURRENT_USER, regKeyPath, regValueName, fmt.Sprintf(`"%s" start --hidden`, binaryPath))
 }
 
 func unregisterAutoStart() error {

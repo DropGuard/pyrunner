@@ -8,8 +8,6 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-
-	"github.com/DropGuard/pyrunner/internal/cli"
 )
 
 func newInstallCmd() *cobra.Command {
@@ -27,10 +25,16 @@ func newInstallCmd() *cobra.Command {
 			}
 			ext := filepath.Ext(execPath)
 
+			daemonSource := findDaemonBinary(execPath)
+			if daemonSource == "" {
+				return fmt.Errorf("pyrunnerd%s not found next to %s — build it first with: go build ./cmd/pyrunnerd/", ext, execPath)
+			}
+
 			// Stop existing daemon FIRST (binary may be locked on Windows)
 			printInfo("Stopping existing daemon (if running)...")
-			stopClient := cli.NewClient(cfg.DaemonIpcPath)
-			stopClient.Shutdown()
+			if err := stopDaemon(true); err != nil {
+				return err
+			}
 
 			// Deploy CLI binary. Skip when the source is already the target
 			// (upgrading an installed version: execPath == bin/pyrunner), since
@@ -48,10 +52,6 @@ func newInstallCmd() *cobra.Command {
 			}
 
 			// Deploy daemon binary (must be next to the CLI binary)
-			daemonSource := findDaemonBinary(execPath)
-			if daemonSource == "" {
-				return fmt.Errorf("pyrunnerd%s not found next to %s — build it first with: go build ./cmd/pyrunnerd/", ext, execPath)
-			}
 			daemonTarget := filepath.Join(cfg.BinDir, "pyrunnerd"+ext)
 			// Skip when already in place (upgrade of an installed version).
 			if daemonSource != daemonTarget {
@@ -63,7 +63,7 @@ func newInstallCmd() *cobra.Command {
 
 			// Register auto-start
 			if err := registerAutoStart(cliTarget); err != nil {
-				printWarn(fmt.Sprintf("Could not register auto-start: %v", err))
+				return fmt.Errorf("register auto-start: %w", err)
 			} else {
 				printInfo("Registered for auto-start on login")
 			}
@@ -76,24 +76,9 @@ func newInstallCmd() *cobra.Command {
 				printInfo(fmt.Sprintf("Added to PATH: %s", linkPath))
 			}
 
-			// Start daemon. Wait for the old daemon to actually exit (Health
-			// stops responding) so the fresh binary is what starts — otherwise
-			// startDaemonBinary would see the lingering process as "already
-			// running" and skip, leaving the new binary unloaded.
-			printInfo("Waiting for old daemon to stop...")
-			startClient := cli.NewClient(cfg.DaemonIpcPath)
-			if err := withRetry(func() error {
-				if _, err := startClient.Health(); err == nil {
-					return fmt.Errorf("daemon still running")
-				}
-				return nil
-			}, 5*time.Second, 200*time.Millisecond); err != nil {
-				printWarn("Old daemon did not stop in time; it may hold the binary lock")
-			}
-
 			printInfo("Starting daemon...")
-			if err := startDaemonBinary(cfg); err != nil {
-				printWarn(fmt.Sprintf("Could not start daemon: %v (start manually with 'pyrunner start')", err))
+			if err := startDaemon(daemonTarget); err != nil {
+				return fmt.Errorf("installed binaries but startup failed: %w", err)
 			}
 
 			printSuccess("PyRunner installed successfully")
