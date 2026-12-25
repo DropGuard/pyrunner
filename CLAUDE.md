@@ -53,7 +53,7 @@ CI (`.github/workflows/ci.yml`) runs build/test/vet on linux/windows/macos. The 
 - **`internal/version`** — `version.String()`; injected at build via ldflags.
 
 ### Catch-up (compensation) semantics
-On daemon start (`cmd/pyrunnerd/main.go`), `catchUpMissedJobs` runs every job whose `next_run_time` is already in the past (and not currently running) exactly **once** per missed slot. `robfig/cron` only schedules future occurrences, so without this a job missed while the daemon was down would never run. After the catch-up run, `ExecuteJob` advances `next_run_time` to the next future occurrence, so the daemon never double-runs or disturbs the next scheduled slot. This behavior is unit-tested in `cmd/pyrunnerd/main_test.go`.
+On daemon start (`cmd/pyrunnerd/main.go`), `catchUpMissedJobs` runs every job whose `next_run_time` is already in the past (and not currently running) **once**, coalescing any missed occurrences. New schedules begin with the next future occurrence, so without this startup pass a job missed while the daemon was down would never run. The database claims the run and advances `next_run_time` in one transaction. Completion writes the result by run ID and never advances the schedule. This behavior is unit-tested in `cmd/pyrunnerd/main_test.go`. During normal operation, the scheduler's wall-clock checks also coalesce occurrences missed while the machine was suspended, without requiring a daemon restart.
 
 ### Trigger types & next_run advancement
 - `TriggerScheduled` / `TriggerCatchUp` → advance `next_run_time` (consume the slot).
@@ -63,7 +63,7 @@ On daemon start (`cmd/pyrunnerd/main.go`), `catchUpMissedJobs` runs every job wh
 
 - **DB tests** (`internal/db/repository_test.go`) use `OpenMemory()` — a shared in-memory DB, no temp files.
 - **Config tests** (`internal/config/config_test.go`) test `newFromEnv` by injecting a fake `getenv` func, and `ForTest`/`EnsureEnv` against a temp dir.
-- **Daemon integration** (`internal/daemon/integration_test.go`) boots the real Server on a Unix socket in a temp dir, then drives it through `internal/cli.Client`. Sets `daemon.ShutdownFn` and defers cleanup. Polls `/health` up to 5s before proceeding.
+- **Daemon integration** (`internal/daemon/integration_test.go`) boots the real Server on a Unix socket in a temp dir, then drives it through `internal/cli.Client`. Injects a shutdown callback and defers cleanup. Polls `/health` up to 5s before proceeding.
 - **Run-to-completion** (`integration_run_test.go`, linux-only) uses a fake `uv` shim at `testdata/fakebin/uv` prepended to `PATH` so no real uv is needed.
 - **Scheduler calc** (`scheduler_calc_test.go`) tests `CalculateNextRun` with explicit `time.Date` bases (including past-time → next future occurrence, never backfill).
 - **Singleton** (`singleton_test.go`) spawns a helper subprocess to prove a second instance is rejected, then released.

@@ -118,4 +118,11 @@ func TestDaemonRunToCompletion(t *testing.T) {
 		}
 		collect.Errorf("run-job not found in job list")
 	}, 10*time.Second, 200*time.Millisecond, "job should finish with exit 0 and expected log output")
+	// An acknowledged manual run must already be protected from removal.
+	require.NoError(t, os.WriteFile(filepath.Join(fakeBin, "uv"), []byte("#!/bin/sh\nexec sleep 30\n"), 0700))
+	t.Cleanup(func() { require.NoError(t, executor.Shutdown()) })
+	require.NoError(t, testClient.RunJob("run-job"))
+	require.ErrorContains(t, testClient.RemoveJob("run-job"), "ALREADY_RUNNING")
+	require.NoError(t, testClient.KillJob("run-job"))
+	require.NoError(t, testClient.RemoveJob("run-job"))
 }

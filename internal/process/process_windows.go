@@ -3,10 +3,13 @@
 package process
 
 import (
+	"errors"
 	"fmt"
 	"os/exec"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
 
 func setProcessGroup(cmd *exec.Cmd) {
@@ -54,6 +57,18 @@ func taskkill(pid int, force bool) error {
 	cmd := exec.Command("taskkill", args...)
 	output, err := cmd.CombinedOutput()
 	if err != nil {
+		// A graceful termination or a previous crash can leave no process
+		// for taskkill to find. Don't block startup on an already dead PID.
+		handle, lookupErr := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(pid))
+		if errors.Is(lookupErr, windows.ERROR_INVALID_PARAMETER) {
+			return nil
+		}
+		if lookupErr == nil {
+			defer windows.CloseHandle(handle)
+			if status, waitErr := windows.WaitForSingleObject(handle, 0); waitErr == nil && status == windows.WAIT_OBJECT_0 {
+				return nil
+			}
+		}
 		return fmt.Errorf("taskkill: %w: %s", err, output)
 	}
 	return nil

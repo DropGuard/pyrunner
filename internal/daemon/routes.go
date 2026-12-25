@@ -17,7 +17,6 @@ import (
 
 	"github.com/DropGuard/pyrunner/internal/db"
 	apperrors "github.com/DropGuard/pyrunner/internal/errors"
-	"github.com/DropGuard/pyrunner/internal/process"
 	"github.com/DropGuard/pyrunner/internal/version"
 )
 
@@ -80,15 +79,6 @@ func (s *Server) Router() http.Handler {
 	})
 
 	return r
-}
-
-// SetShutdown wires the teardown closure into the Server so the
-// /daemon/shutdown endpoint can trigger it. It is separate from NewServer so
-// callers can construct the Server (and its Router) before building the
-// teardown, which typically needs to close the HTTP server that wraps the
-// Router.
-func (s *Server) SetShutdown(fn func()) {
-	s.shutdown = fn
 }
 
 func writeJSON(w http.ResponseWriter, status int, v interface{}) {
@@ -328,22 +318,19 @@ func (s *Server) handleRunJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Fast-path reject when the job is already running. The authoritative
-	// duplicate guard lives in ExecuteJob (its MarkAsRunning is an atomic
-	// conditional UPDATE), which also covers races between the scheduler, the
-	// catch-up pass and this endpoint. This pre-check is just so the common
-	// double-run case fails fast with a clear 409.
-	if job.Status == db.JobStatusRunning {
+	execute, err := s.executor.begin(job, TriggerManual)
+	switch {
+	case errors.Is(err, db.ErrJobRunning):
 		writeErr(w, 409, apperrors.ErrAlreadyRunning, "Task '"+name+"' is already running")
 		return
+	case err != nil:
+		writeErr(w, 500, apperrors.ErrInternal, err.Error())
+		return
+	case execute == nil:
+		writeErr(w, 409, apperrors.ErrValidation, "Task changed while starting. Retry the command.")
+		return
 	}
-
-	// Fire and forget. Do NOT pre-mark the job as running here: ExecuteJob's
-	// MarkAsRunning is the single atomic gate, and pre-marking would make that
-	// gate reject this very run (the row is already "running" by the time
-	// ExecuteJob checks it), silently swallowing the trigger.
-	go s.executor.ExecuteJob(job, TriggerManual)
-
+	go execute()
 	writeOK(w, map[string]string{"triggered": name})
 }
 
@@ -353,47 +340,15 @@ func (s *Server) handleKillJob(w http.ResponseWriter, r *http.Request) {
 	if job == nil {
 		return
 	}
-	if job.Status != db.JobStatusRunning || job.PID == nil {
+	if !s.executor.Cancel(job.ID) {
 		writeErr(w, 400, apperrors.ErrValidation, "Task '"+name+"' is not running")
-		return
-	}
-
-	// Graceful: SIGTERM first, escalating to SIGKILL after a short grace
-	// period, so a script gets the chance to flush and clean up. Killing a
-	// tree that has already exited is treated as success.
-	if err := process.KillTree(*job.PID, false); err != nil {
-		writeErr(w, 500, apperrors.ErrInternal, "Failed to kill task: "+err.Error())
 		return
 	}
 	writeOK(w, map[string]string{"killed": name})
 }
 
 func (s *Server) handleKillAll(w http.ResponseWriter, r *http.Request) {
-	jobs, err := s.repo.GetAll()
-	if err != nil {
-		writeErr(w, 500, apperrors.ErrInternal, err.Error())
-		return
-	}
-	killed := 0
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	for _, job := range jobs {
-		if job.Status == db.JobStatusRunning && job.PID != nil {
-			wg.Add(1)
-			go func(pid int) {
-				defer wg.Done()
-				// Concurrent graceful kills: each carries its own
-				// TERM→KILL grace delay, which must not serialize.
-				if err := process.KillTree(pid, false); err == nil {
-					mu.Lock()
-					killed++
-					mu.Unlock()
-				}
-			}(*job.PID)
-		}
-	}
-	wg.Wait()
-	writeOK(w, map[string]int{"killed": killed})
+	writeOK(w, map[string]int{"killed": s.executor.CancelAll()})
 }
 
 func (s *Server) handleGetJobLogs(w http.ResponseWriter, r *http.Request) {

@@ -1,9 +1,11 @@
 package daemon
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -29,11 +31,18 @@ type Executor struct {
 	}
 	notifier       notify.Notifier
 	notifyWarnOnce sync.Once
+	mu             sync.Mutex
+	wg             sync.WaitGroup
+	stopping       bool
+	active         map[int64]*activeExecution
+	pending        map[int64]completion
+	retryClaims    map[int64]retryClaim
+	spawn          func(string) (*process.Job, error)
 }
 
 // TriggerType identifies why a job is being executed. It drives two things:
 //   - the run-type label written into the job log ("Scheduled"/"CatchUp"/"Manual"), and
-//   - whether next_run_time is advanced after the run.
+//   - whether next_run_time is advanced on admission.
 //
 // Scheduled (cron fired) and CatchUp (missed slot made up at daemon start)
 // both consume the schedule and advance next_run_time. Manual (user ran it)
@@ -71,48 +80,42 @@ func NewExecutor(repo *db.Repository, cfg interface {
 	GetLogsDir() string
 	GetDefaultTimeout() int
 }, notifier notify.Notifier) *Executor {
-	return &Executor{repo: repo, config: cfg, notifier: notifier}
+	return &Executor{
+		repo: repo, config: cfg, notifier: notifier,
+		active:      make(map[int64]*activeExecution),
+		pending:     make(map[int64]completion),
+		retryClaims: make(map[int64]retryClaim),
+		spawn:       process.Spawn,
+	}
 }
 
 func (e *Executor) ExecuteJob(job *db.Job, trigger TriggerType) {
-	logPath := filepath.Join(e.config.GetLogsDir(), job.Name+".log")
-	startTime := time.Now()
-
-	runType := trigger.String()
-
-	fmt.Printf("[%s] Starting job: %s\n", runType, job.Name)
-
-	// Mark the job as running and stamp last_run_time. Every trigger path
-	// (daemon scheduler, catch-up, API create/edit, manual run) funnels
-	// through ExecuteJob, so stamping here guarantees last_run_time is kept
-	// in sync and status is set to running while the process is in flight.
-	//
-	// MarkAsRunning is an atomic conditional UPDATE (WHERE status != running),
-	// so it doubles as the duplicate-execution guard: if the scheduler fires at
-	// the same moment a manual `pyrunner run` is in flight, exactly one caller
-	// wins the UPDATE and the loser returns here instead of spawning a second
-	// process that would race on the same log file.
-	if updated, err := e.repo.MarkAsRunning(job.ID); err == nil && updated != nil {
-		job.LastRunTime = updated.LastRunTime
-	} else {
-		if err != nil {
-			fmt.Printf("[%s] Job %s: failed to mark as running, skipping: %v\n", runType, job.Name, err)
-		} else {
-			fmt.Printf("[%s] Job %s is already running; skipping duplicate trigger\n", runType, job.Name)
-		}
-		// A scheduled or catch-up trigger that loses the race must still
-		// consume its slot: leave next_run_time in the past and a daemon
-		// restart mid-run would see a past-due job and start a second process
-		// on top of the one that is actually running. The winner's Finalize
-		// will then set the same next future occurrence, making this update
-		// idempotent.
-		if trigger.advancesNextRun() {
-			if err := e.repo.AdvanceNextRun(job.ID, e.calcNextRun(job, true, startTime)); err != nil {
-				fmt.Printf("[%s] Job %s: failed to advance next run after duplicate skip: %v\n", runType, job.Name, err)
-			}
-		}
-		return
+	execute, err := e.begin(job, trigger)
+	if err != nil && !errors.Is(err, db.ErrJobRunning) {
+		log.Printf("Job %s: failed to claim execution: %v", job.Name, err)
 	}
+	if execute != nil {
+		execute()
+	}
+}
+
+func (e *Executor) execute(job *db.Job, run *db.Run, active *activeExecution, startTime time.Time) {
+	logPath := filepath.Join(e.config.GetLogsDir(), job.Name+".log")
+	runType := run.Trigger
+	log.Printf("[%s] Starting job %s (run %d)", runType, job.Name, run.ID)
+	var notification string
+	result := completion{runID: run.ID, exitCode: -1, status: db.JobStatusFailed, reason: "execution_interrupted"}
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			result.reason = fmt.Sprintf("executor_panic: %v", recovered)
+			log.Printf("Job %s: %s", job.Name, result.reason)
+		}
+		result.finishedAt = time.Now()
+		e.complete(job.ID, active, result)
+		if notification != "" {
+			e.notifyFailure(job.Name, notification)
+		}
+	}()
 
 	// Rotate the log if it has grown past 5 MiB so the file never runs away.
 	// Newer content goes to <name>.log, the previous content to <name>.log.old.
@@ -124,10 +127,10 @@ func (e *Executor) ExecuteJob(job *db.Job, trigger TriggerType) {
 	if info, err := os.Stat(logPath); err == nil && info.Size() > 5*1024*1024 {
 		oldPath := logPath + ".old"
 		if err := os.Remove(oldPath); err != nil && !os.IsNotExist(err) {
-			fmt.Printf("Failed to remove old log %s: %v\n", oldPath, err)
+			log.Printf("Failed to remove old log %s: %v\n", oldPath, err)
 		}
 		if err := os.Rename(logPath, oldPath); err != nil {
-			fmt.Printf("Failed to rotate log %s: %v\n", logPath, err)
+			log.Printf("Failed to rotate log %s: %v\n", logPath, err)
 		}
 	}
 
@@ -139,7 +142,7 @@ func (e *Executor) ExecuteJob(job *db.Job, trigger TriggerType) {
 	logFile, err := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		// Fall back to no-op logging rather than aborting the run.
-		fmt.Printf("Failed to open log %s: %v\n", logPath, err)
+		log.Printf("Failed to open log %s: %v\n", logPath, err)
 	}
 	if logFile != nil {
 		defer logFile.Close()
@@ -171,12 +174,20 @@ func (e *Executor) ExecuteJob(job *db.Job, trigger TriggerType) {
 			"================================================================================\n",
 		runType, startTime.Format(time.RFC3339),
 	))
+	if run.ScheduledAt != nil {
+		writeLog(fmt.Sprintf("Run ID: %d | Scheduled: %s | Delay: %.1fs\n", run.ID, time.UnixMilli(*run.ScheduledAt).Format(time.RFC3339), float64(startTime.UnixMilli()-*run.ScheduledAt)/1000))
+	} else {
+		writeLog(fmt.Sprintf("Run ID: %d\n", run.ID))
+	}
 
 	// Spawn process
-	proc, err := process.Spawn(job.ScriptPath)
+	if active.ctx.Err() != nil {
+		result.reason = context.Cause(active.ctx).Error()
+		return
+	}
+	proc, err := e.spawn(job.ScriptPath)
 	if err != nil {
-		fmt.Printf("Failed to spawn job %s: %v\n", job.Name, err)
-		nextRun := e.calcNextRun(job, trigger.advancesNextRun(), startTime)
+		log.Printf("Failed to spawn job %s: %v\n", job.Name, err)
 		status := db.JobStatusFailed
 		reason := fmt.Sprintf("failed to spawn: %v", err)
 		if errors.Is(err, process.ErrScriptNotFound) {
@@ -185,30 +196,38 @@ func (e *Executor) ExecuteJob(job *db.Job, trigger TriggerType) {
 			status = db.JobStatusMissingScript
 			reason = "script not found"
 		}
-		if err := e.repo.Finalize(job.ID, -1, nextRun, status); err != nil {
-			fmt.Printf("Job %s: failed to finalize: %v\n", job.Name, err)
-		}
+		result.status, result.reason = status, reason
 		writeLog(fmt.Sprintf("\nERROR: Failed to spawn: %v\n", err))
-		e.notifyFailure(job.Name, reason)
+		notification = reason
 		return
 	}
 
-	if err := e.repo.UpdatePID(job.ID, proc.PID); err != nil {
-		fmt.Printf("Job %s: failed to record pid: %v\n", job.Name, err)
-	}
-
-	// Timeout
-	timeoutDone := make(chan struct{})
+	defer proc.ClosePipes()
+	processDone := make(chan struct{})
+	watcherDone := make(chan struct{})
 	timeoutSec := e.config.GetDefaultTimeout()
+	timeout := time.AfterFunc(time.Duration(timeoutSec)*time.Second, func() { active.cancel(errTimeout) })
+	defer timeout.Stop()
 	go func() {
+		defer close(watcherDone)
 		select {
-		case <-time.After(time.Duration(timeoutSec) * time.Second):
-			fmt.Printf("Job %s timed out after %ds. Killing tree...\n", job.Name, timeoutSec)
-			process.KillTree(proc.PID, false)
-			writeLog(fmt.Sprintf("\n[TIMEOUT] Job exceeded %ds and was killed.\n", timeoutSec))
-		case <-timeoutDone:
+		case <-processDone:
+			return
+		case <-active.ctx.Done():
+			select {
+			case <-processDone:
+				return
+			default:
+			}
+			if err := process.KillTree(proc.PID, false); err != nil {
+				log.Printf("Job %s: failed to kill process tree: %v", job.Name, err)
+			}
 		}
 	}()
+	if err := e.repo.SetRunPID(run.ID, proc.PID); err != nil {
+		log.Printf("Job %s: failed to record PID; stopping child: %v", job.Name, err)
+		active.cancel(fmt.Errorf("pid_persistence_failed: %w", err))
+	}
 
 	// Stream output
 	stdout, stderr := proc.OutputPipes()
@@ -243,29 +262,18 @@ func (e *Executor) ExecuteJob(job *db.Job, trigger TriggerType) {
 		e.streamToLog(stderr, writeToLog)
 	}()
 
-	// Reap the process while the readers drain the pipes. The readers reach
-	// EOF only once every write end is closed — the child's at exit, and (in
-	// the normal case) nothing else holds them, so EOF lands within moments of
-	// the exit. Waiting concurrently (instead of reaping first) is what makes
-	// the capture lossless: os/exec closes StdoutPipe read ends during Wait,
-	// so reaping before the readers finish races them and can discard the
-	// tail of the script's output — the most interesting part, e.g. the final
-	// error line.
-	waitDone := make(chan struct{})
-	var exitCode int
-	var waitErr error
-	go func() {
-		exitCode, waitErr = proc.Wait()
-		close(waitDone)
-	}()
-
+	// Spawn gives us independent read ends, so Wait can run concurrently
+	// with both readers without discarding the last output from the child.
 	drained := make(chan struct{})
 	go func() {
 		wg.Wait()
 		close(drained)
 	}()
-
-	<-waitDone
+	exitCode, waitErr := proc.Wait()
+	timeout.Stop()
+	close(processDone)
+	<-watcherDone
+	cause := context.Cause(active.ctx)
 	select {
 	case <-drained:
 		// All output captured.
@@ -277,14 +285,11 @@ func (e *Executor) ExecuteJob(job *db.Job, trigger TriggerType) {
 		proc.ClosePipes()
 		<-drained
 	}
-	close(timeoutDone)
 
 	if waitErr != nil {
-		fmt.Printf("Job %s wait error: %v\n", job.Name, waitErr)
+		log.Printf("Job %s wait error: %v\n", job.Name, waitErr)
 	}
 
-	// Finalize
-	nextRun := e.calcNextRun(job, trigger.advancesNextRun(), startTime)
 	duration := time.Since(startTime).Seconds()
 	// A non-zero exit leaves the row in the failed status (not idle), so the
 	// task list shows the failure in red until the next run — the exit code
@@ -295,32 +300,42 @@ func (e *Executor) ExecuteJob(job *db.Job, trigger TriggerType) {
 	if exitCode != 0 {
 		finalStatus = db.JobStatusFailed
 	}
-	if err := e.repo.Finalize(job.ID, exitCode, nextRun, finalStatus); err != nil {
-		// A failed Finalize leaves the row "running" until the next daemon
-		// start reaps it — surface it loudly, since every further trigger of
-		// this job is rejected while the row looks busy.
-		fmt.Printf("Job %s: failed to finalize: %v\n", job.Name, err)
+	result.exitCode, result.status = exitCode, finalStatus
+	result.reason = "completed"
+	if exitCode != 0 {
+		result.reason = fmt.Sprintf("exit code %d", exitCode)
+	}
+	if cause != nil {
+		result.reason = cause.Error()
+		result.status = db.JobStatusFailed
+		if result.exitCode == 0 {
+			result.exitCode = -1
+		}
+		if errors.Is(cause, errTimeout) {
+			writeLog(fmt.Sprintf("\n[TIMEOUT] Job exceeded %ds.\n", timeoutSec))
+		} else {
+			writeLog(fmt.Sprintf("\n[STOPPED] %s\n", result.reason))
+		}
 	}
 
 	status := "Success"
-	if exitCode != 0 {
+	if result.status != db.JobStatusIdle {
 		status = "Failed"
 	}
 	writeLog(fmt.Sprintf(
 		"--------------------------------------------------------------------------------\n"+
 			"[RUN FINISHED] | Status: %s | Duration: %.1fs | Exit Code: %d | Time: %s\n"+
 			"--------------------------------------------------------------------------------\n",
-		status, duration, exitCode, time.Now().Format(time.RFC3339),
+		status, duration, result.exitCode, time.Now().Format(time.RFC3339),
 	))
 
-	if exitCode == 0 {
-		fmt.Printf("Job %s completed successfully.\n", job.Name)
+	if result.status == db.JobStatusIdle {
+		log.Printf("Job %s completed successfully.\n", job.Name)
 	} else {
-		fmt.Printf("Job %s failed with exit code %d.\n", job.Name, exitCode)
-		// Runs killed by the timeout land here too — the killed process
-		// reports a non-zero exit code, which is exactly the failure a user
-		// wants to know about.
-		e.notifyFailure(job.Name, fmt.Sprintf("exit code %d", exitCode))
+		log.Printf("Job %s failed: %s", job.Name, result.reason)
+		if !errors.Is(cause, errShutdown) && !errors.Is(cause, errCancelled) {
+			notification = result.reason
+		}
 	}
 }
 
@@ -335,7 +350,7 @@ func (e *Executor) notifyFailure(jobName, reason string) {
 	}
 	if err := e.notifier.NotifyFailure(jobName, reason); err != nil {
 		e.notifyWarnOnce.Do(func() {
-			fmt.Printf("Desktop notification failed (further warnings suppressed): %v\n", err)
+			log.Printf("Desktop notification failed (further warnings suppressed): %v\n", err)
 		})
 	}
 }
@@ -359,15 +374,4 @@ func (e *Executor) streamToLog(r io.Reader, write func(string)) {
 			break
 		}
 	}
-}
-
-func (e *Executor) calcNextRun(job *db.Job, advance bool, baseTime time.Time) int64 {
-	if !advance {
-		return job.NextRunTime
-	}
-	next, err := CalculateNextRun(job.Cron, baseTime)
-	if err != nil {
-		return 0
-	}
-	return next.UnixMilli()
 }

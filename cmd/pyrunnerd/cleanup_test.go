@@ -33,11 +33,11 @@ func runningJob(t *testing.T, repo *db.Repository, name string, pid int) {
 	job, err := repo.GetByName(name)
 	require.NoError(t, err)
 
-	updated, err := repo.MarkAsRunning(job.ID)
+	updated, run, err := repo.BeginRun(job, "Manual", time.Now(), nil)
 	require.NoError(t, err)
 	require.NotNil(t, updated, "job should transition to running")
 
-	require.NoError(t, repo.UpdatePID(job.ID, pid))
+	require.NoError(t, repo.SetRunPID(run.ID, pid))
 }
 
 // TestCleanupStaleRunningJobsKillsBeforeReset is the behavioral guarantee
@@ -46,7 +46,7 @@ func runningJob(t *testing.T, repo *db.Repository, name string, pid int) {
 // reap that tree BEFORE CleanupStaleJobs nulls the pid — otherwise the reset
 // makes the orphan unreachable and the scheduler could re-trigger the job on
 // top of a live process. A job that is running but has no PID (row written
-// before UpdatePID, or pid lost) cannot be killed and is just reset.
+// before SetRunPID, or pid lost) cannot be killed and is just reset.
 func TestCleanupStaleRunningJobsKillsBeforeReset(t *testing.T) {
 	repo := openMemRepo(t)
 	killer := &recordingKiller{}
@@ -54,7 +54,7 @@ func TestCleanupStaleRunningJobsKillsBeforeReset(t *testing.T) {
 	runningJob(t, repo, "crashed-job", 4242)
 	require.NoError(t, repo.Add(db.AddJobRequest{Name: "idle-job", ScriptPath: "/tmp/y.py", Cron: "0 12 * * *"}, time.Now().Add(time.Hour).UnixMilli()))
 
-	cleanupStaleRunningJobs(repo, killer)
+	require.NoError(t, cleanupStaleRunningJobs(repo, killer))
 
 	assert.Equal(t, []int{4242}, killer.killed, "the orphaned tree must be killed while its row still carries the PID")
 
@@ -67,7 +67,7 @@ func TestCleanupStaleRunningJobsKillsBeforeReset(t *testing.T) {
 }
 
 // TestCleanupStaleRunningJobsWithoutPID covers rows that are running but have
-// no PID (e.g. the crash happened between MarkAsRunning and UpdatePID). The
+// no PID (e.g. the crash happened between BeginRun and SetRunPID). The
 // process cannot be reached, so cleanup only resets the row; it must not
 // error or hang.
 func TestCleanupStaleRunningJobsWithoutPID(t *testing.T) {
@@ -77,11 +77,11 @@ func TestCleanupStaleRunningJobsWithoutPID(t *testing.T) {
 	require.NoError(t, repo.Add(db.AddJobRequest{Name: "orphan-no-pid", ScriptPath: "/tmp/z.py", Cron: "0 12 * * *"}, time.Now().Add(time.Hour).UnixMilli()))
 	job, err := repo.GetByName("orphan-no-pid")
 	require.NoError(t, err)
-	updated, err := repo.MarkAsRunning(job.ID)
+	updated, _, err := repo.BeginRun(job, "Manual", time.Now(), nil)
 	require.NoError(t, err)
 	require.NotNil(t, updated)
 
-	cleanupStaleRunningJobs(repo, killer)
+	require.NoError(t, cleanupStaleRunningJobs(repo, killer))
 
 	assert.Empty(t, killer.killed, "nothing to kill without a pid")
 	job, err = repo.GetByName("orphan-no-pid")
