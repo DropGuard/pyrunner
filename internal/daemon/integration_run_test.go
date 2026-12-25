@@ -125,6 +125,12 @@ func TestDaemonRunToCompletion(t *testing.T) {
 	require.Equal(t, "success", runs[0].Status)
 	require.NotNil(t, runs[0].FinishedAt)
 	require.Nil(t, runs[0].ScheduledAt)
+	firstID := runs[0].ID
+	firstLog, err := testClient.GetRunLogs("run-job", firstID, 0)
+	require.NoError(t, err)
+	require.Contains(t, firstLog, "integration ok")
+	_, err = testClient.GetRunLogs("other-job", firstID, 0)
+	require.ErrorContains(t, err, "RUN_NOT_FOUND")
 
 	// An acknowledged manual run must already be protected from removal.
 	require.NoError(t, os.WriteFile(filepath.Join(fakeBin, "uv"), []byte("#!/bin/sh\nexec sleep 30\n"), 0700))
@@ -137,4 +143,20 @@ func TestDaemonRunToCompletion(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, runs, 1)
 	require.Equal(t, "cancelled", runs[0].Reason)
+
+	// Both runs now share one file. Even after removal, history IDs should
+	// still select exactly one block from either retained generation.
+	path := filepath.Join(cfg.LogsDir, "run-job.log")
+	require.NoError(t, os.Rename(path, path+".old"))
+	require.NoError(t, os.WriteFile(path, []byte("different output\n"), 0o600))
+	archived, err := testClient.GetRunLogs("run-job", firstID, 0)
+	require.NoError(t, err)
+	require.Equal(t, firstLog, archived)
+	tail, err := testClient.GetRunLogs("run-job", firstID, 2)
+	require.NoError(t, err)
+	require.Contains(t, tail, "[RUN FINISHED]")
+	require.NotContains(t, tail, "integration ok")
+	require.NoError(t, os.Remove(path+".old"))
+	_, err = testClient.GetRunLogs("run-job", firstID, 0)
+	require.ErrorContains(t, err, "LOG_UNAVAILABLE")
 }

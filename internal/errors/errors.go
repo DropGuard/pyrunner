@@ -6,6 +6,8 @@ type ErrorCode string
 
 const (
 	ErrJobNotFound    ErrorCode = "JOB_NOT_FOUND"
+	ErrRunNotFound    ErrorCode = "RUN_NOT_FOUND"
+	ErrLogUnavailable ErrorCode = "LOG_UNAVAILABLE"
 	ErrValidation     ErrorCode = "VALIDATION_ERROR"
 	ErrInternal       ErrorCode = "INTERNAL_ERROR"
 	ErrAlreadyRunning ErrorCode = "ALREADY_RUNNING"

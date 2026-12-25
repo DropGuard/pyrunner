@@ -4,8 +4,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -373,39 +375,76 @@ func (s *Server) handleGetRuns(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetJobLogs(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "name")
-	if s.getJobOrRespond(w, name) == nil {
-		return
-	}
-
-	logPath := filepath.Join(s.config.GetLogsDir(), name+".log")
-	content, err := os.ReadFile(logPath)
+	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
-		writeOK(w, map[string]string{"content": ""})
+		writeErr(w, 400, apperrors.ErrValidation, "Invalid log query")
 		return
 	}
-
 	lines := 0
-	if l := r.URL.Query().Get("lines"); l != "" {
-		var err error
+	if l := query.Get("lines"); l != "" {
 		if lines, err = strconv.Atoi(l); err != nil || lines < 0 {
 			writeErr(w, 400, apperrors.ErrValidation, "Invalid lines parameter: "+l)
 			return
 		}
 	}
 
-	if lines > 0 {
-		// Drop the final newline before splitting so it doesn't count as an
-		// extra (empty) last line — `logs -n 1` must show the last real line.
-		allLines := strings.Split(strings.TrimSuffix(string(content), "\n"), "\n")
-		if lines > len(allLines) {
-			lines = len(allLines)
+	if query.Has("run") {
+		id, err := strconv.ParseInt(query.Get("run"), 10, 64)
+		if err != nil || id <= 0 || len(query["run"]) != 1 {
+			writeErr(w, 400, apperrors.ErrValidation, "run must be a single positive integer")
+			return
 		}
-		writeOK(w, map[string]string{"content": strings.Join(allLines[len(allLines)-lines:], "\n")})
+		s.writeRunLogs(w, name, id, lines)
 		return
 	}
 
-	// Default: only the last execution block
-	writeOK(w, map[string]string{"content": extractLastBlock(string(content))})
+	if s.getJobOrRespond(w, name) == nil {
+		return
+	}
+	content, err := os.ReadFile(filepath.Join(s.config.GetLogsDir(), name+".log"))
+	if err != nil && !os.IsNotExist(err) {
+		writeErr(w, 500, apperrors.ErrInternal, err.Error())
+		return
+	}
+	block := string(content)
+	if lines == 0 {
+		block = extractLastBlock(block)
+	}
+	writeOK(w, map[string]string{"content": tailLog(block, lines)})
+}
+
+func (s *Server) writeRunLogs(w http.ResponseWriter, name string, id int64, lines int) {
+	// History survives removal, so check ownership against runs, not jobs.
+	run, err := s.repo.GetRun(name, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeErr(w, 404, apperrors.ErrRunNotFound, fmt.Sprintf("Run %d not found for task '%s'", id, name))
+		return
+	}
+	if err != nil {
+		writeErr(w, 500, apperrors.ErrInternal, err.Error())
+		return
+	}
+	if run.Status == "skipped" {
+		writeErr(w, 404, apperrors.ErrLogUnavailable, fmt.Sprintf("Run %d was skipped (%s); no log was written", id, run.Reason))
+		return
+	}
+	path := filepath.Join(s.config.GetLogsDir(), run.JobName+".log")
+	// The executor rotates only between runs. A run is always in one file.
+	for _, file := range []string{path, path + ".old"} {
+		content, err := os.ReadFile(file)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			writeErr(w, 500, apperrors.ErrInternal, err.Error())
+			return
+		}
+		if block := extractRunBlock(string(content), id); block != "" {
+			writeOK(w, map[string]any{"run_id": id, "content": tailLog(block, lines)})
+			return
+		}
+	}
+	writeErr(w, 404, apperrors.ErrLogUnavailable, fmt.Sprintf("No log found for run %d in the current or rotated log", id))
 }
 
 func (s *Server) handleGetAllLogs(w http.ResponseWriter, r *http.Request) {
@@ -426,16 +465,6 @@ func (s *Server) handleGetAllLogs(w http.ResponseWriter, r *http.Request) {
 		logs[job.Name] = extractLastBlock(string(content))
 	}
 	writeOK(w, logs)
-}
-
-const logMarker = "================================================================================\n[RUN STARTED]"
-
-func extractLastBlock(content string) string {
-	blocks := strings.Split(content, logMarker)
-	if len(blocks) > 1 {
-		return logMarker + blocks[len(blocks)-1]
-	}
-	return content
 }
 
 func (s *Server) handleShutdown(w http.ResponseWriter, r *http.Request) {

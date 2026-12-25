@@ -77,6 +77,7 @@ pyrunner list                # show all tasks with status & next run
 pyrunner run my-task         # trigger now (without advancing the schedule)
 pyrunner logs my-task -n 50  # tail the last 50 lines
 pyrunner history my-task     # planned and actual start times, delays and outcomes
+pyrunner logs my-task --run 104  # use the RUN column from history
 
 pyrunner install             # deploy + register as a system service
 pyrunner uninstall -w        # remove the service and wipe all data
@@ -98,7 +99,8 @@ pyrunner uninstall -w        # remove the service and wipe all data
 | ✅ `add <url> [cron]` | Clone a Git repo and schedule it. Name = repo name. |
 | ✅ `list` *(`ls`)* | List tasks with status and next run time. |
 | ✅ `run [name]` | Trigger now (all idle tasks if `name` omitted). Does **not** advance the schedule. |
-| ✅ `logs [name] -n <lines>` | Show logs — last execution of every task if `name` omitted. |
+| ✅ `logs [name]` | Show the latest execution for one task, or for each task if the name is omitted. |
+| ✅ `logs <name> [--run ID] [-n lines]` | Select one execution by history ID. With `-n`, show the last N lines of that run or, without `--run`, of the current task log. |
 | ✅ `history <name> [-n count]` | Show recent runs by task name (default 20, maximum 1000), including skipped and interrupted attempts. |
 | ✅ `remove <name>` *(`rm`)* | Delete a task. Stop a running task with `pyrunner kill <name>` first. |
 
@@ -181,6 +183,10 @@ use direct startup. Login autostart still uses the platform registration.
 
 **Where do logs live?**
 `~/.pyrunner/logs/<task-name>.log` (rotates to `.log.old` at 5 MiB). View with `pyrunner logs <name>`.
+Use the `RUN` column from `pyrunner history <name>` to inspect an earlier attempt:
+`pyrunner logs my-task --run 104 -n 20` shows only its last 20 lines.
+Lookup searches both files, even after task removal. History can outlive
+the log files, and skipped runs produce no log.
 
 Daemon diagnostics go to `~/.pyrunner/daemon.log` with one rotated backup at 5 MiB.
 `pyrunner history <name>` reads execution records collected since the upgrade.

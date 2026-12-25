@@ -169,9 +169,7 @@ func (e *Executor) execute(job *db.Job, run *db.Run, active *activeExecution, st
 
 	// Write run header
 	writeLog(fmt.Sprintf(
-		"\n================================================================================\n"+
-			"[RUN STARTED] | Type: %s | Time: %s\n"+
-			"================================================================================\n",
+		"\n"+logMarker+" | Type: %s | Time: %s\n"+logRule+"\n",
 		runType, startTime.Format(time.RFC3339),
 	))
 	if run.ScheduledAt != nil {

@@ -2,6 +2,7 @@ package commands
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -9,18 +10,39 @@ import (
 
 func newLogsCmd() *cobra.Command {
 	var lines int
+	var run string
 	cmd := &cobra.Command{
-		Use:   "logs [name]",
-		Short: "View task logs",
-		Args:  cobra.MaximumNArgs(1),
+		Use:     "logs [name]",
+		Short:   "View task logs",
+		Example: "  pyrunner logs my-task --run 104\n  pyrunner logs my-task --run 104 -n 20",
+		Args:    cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if lines < 0 {
+				return fmt.Errorf("--lines must be non-negative")
+			}
+			if cmd.Flags().Changed("run") {
+				if len(args) == 0 {
+					return fmt.Errorf("--run requires a task name: pyrunner logs <name> --run <ID>")
+				}
+				id, err := strconv.ParseInt(run, 10, 64)
+				if err != nil || id <= 0 {
+					return fmt.Errorf("--run must be a positive integer from 'pyrunner history %s'", args[0])
+				}
+				content, err := client.GetRunLogs(args[0], id, lines)
+				if err != nil {
+					return err
+				}
+				renderLogContent(content)
+				return nil
+			}
 			if len(args) == 0 {
 				return showAllLogs()
 			}
 			return showJobLogs(args[0], lines)
 		},
 	}
-	cmd.Flags().IntVarP(&lines, "lines", "n", 0, "Number of lines to show")
+	cmd.Flags().StringVar(&run, "run", "", "Select a run by `ID` from 'pyrunner history <name>'")
+	cmd.Flags().IntVarP(&lines, "lines", "n", 0, "Show the last N lines of the task log or selected run")
 	return cmd
 }
 

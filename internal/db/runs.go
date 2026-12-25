@@ -97,6 +97,14 @@ func (r *Repository) FinishRun(runID int64, exitCode int, status JobStatus, reas
 	return tx.Commit()
 }
 
+func (r *Repository) GetRun(name string, id int64) (*Run, error) {
+	var run Run
+	if err := r.db.Get(&run, "SELECT * FROM runs WHERE job_name = ? AND id = ?", name, id); err != nil {
+		return nil, err
+	}
+	return &run, nil
+}
+
 func (r *Repository) GetRuns(name string, limit int) ([]Run, error) {
 	runs := []Run{}
 	err := r.db.Select(&runs, "SELECT * FROM runs WHERE job_name = ? ORDER BY id DESC LIMIT ?", name, limit)

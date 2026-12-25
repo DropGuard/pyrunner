@@ -180,17 +180,41 @@ func (c *Client) KillAllJobs() (int, error) {
 }
 
 func (c *Client) GetJobLogs(name string, lines int) (string, error) {
-	path := "/api/v1/jobs/" + name + "/logs"
-	if lines > 0 {
-		path += fmt.Sprintf("?lines=%d", lines)
+	return c.getLogs(name, 0, lines)
+}
+
+func (c *Client) GetRunLogs(name string, runID int64, lines int) (string, error) {
+	if runID <= 0 {
+		return "", fmt.Errorf("run ID must be positive")
 	}
-	resp, err := c.do("GET", path, nil)
+	return c.getLogs(name, runID, lines)
+}
+
+func (c *Client) getLogs(name string, runID int64, lines int) (string, error) {
+	path := "/api/v1/jobs/" + url.PathEscape(name) + "/logs"
+	query := url.Values{}
+	if runID > 0 {
+		query.Set("run", fmt.Sprint(runID))
+	}
+	if lines > 0 {
+		query.Set("lines", fmt.Sprint(lines))
+	}
+	if len(query) > 0 {
+		path += "?" + query.Encode()
+	}
+	var data struct {
+		Content string `json:"content"`
+		RunID   int64  `json:"run_id"`
+	}
+	_, err := c.request(context.Background(), "GET", path, nil, &data)
 	if err != nil {
 		return "", err
 	}
-	data, _ := resp.Data.(map[string]interface{})
-	content, _ := data["content"].(string)
-	return content, nil
+	// Older daemons silently ignore ?run and return the latest log instead.
+	if runID > 0 && data.RunID != runID {
+		return "", fmt.Errorf("daemon did not confirm run %d; update and restart pyrunnerd", runID)
+	}
+	return data.Content, nil
 }
 
 func (c *Client) GetAllLogs() (map[string]string, error) {
