@@ -171,7 +171,11 @@ Private repositories use your machine's Git credential helper (e.g. `gh auth set
 ## FAQ
 
 **How can I tell if the daemon is running?**
-`start` and `install` wait for the health endpoint. Explicit `stop` waits for cleanup.
+`start` and `install` wait for the health endpoint. On Linux, the installed
+CLI uses a transient systemd user service when available (3 seconds between
+restarts, up to 4 starts per minute). Explicit `stop` waits for cleanup.
+Standalone builds, custom state paths and systems without a user manager
+use direct startup. Login autostart still uses the platform registration.
 
 **Where do logs live?**
 `~/.pyrunner/logs/<task-name>.log` (rotates to `.log.old` at 5 MiB). View with `pyrunner logs <name>`.

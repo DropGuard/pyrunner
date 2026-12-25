@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -67,13 +68,16 @@ func startDaemon(daemonPath string) error {
 	if !hidden {
 		printInfo(fmt.Sprintf("Starting daemon: %s", daemonPath))
 	}
-	cmd := exec.Command(daemonPath)
-	cmd.SysProcAttr = getHideWindowAttr()
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("start daemon: %w", err)
+	var exited chan error
+	if !launchManaged(ctx, daemonPath) {
+		cmd := exec.Command(daemonPath)
+		cmd.SysProcAttr = getHideWindowAttr()
+		if err := cmd.Start(); err != nil {
+			return fmt.Errorf("start daemon: %w", err)
+		}
+		exited = make(chan error, 1)
+		go func() { exited <- cmd.Wait() }()
 	}
-	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
 	logPath := filepath.Join(cfg.PyrunnerDir, "daemon.log")
 	for {
 		probe, stop := context.WithTimeout(ctx, 500*time.Millisecond)
@@ -93,6 +97,36 @@ func startDaemon(daemonPath string) error {
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
+}
+
+// Use a transient user unit for the installed Linux daemon. XDG still owns
+// login startup. Standalone builds and custom state directories stay isolated.
+func launchManaged(ctx context.Context, daemonPath string) bool {
+	if runtime.GOOS != "linux" || filepath.Dir(daemonPath) != cfg.BinDir || os.Getenv("PYRUNNER_DIR") != "" || os.Getenv("PYRUNNER_DB_PATH") != "" {
+		return false
+	}
+	runner, err := exec.LookPath("systemd-run")
+	if err != nil {
+		return false
+	}
+	args := []string{"--user", "--quiet", "--collect", "--unit=pyrunner-session.service", "--service-type=exec",
+		"--property=Restart=on-failure", "--property=RestartSec=3s",
+		"--property=StartLimitIntervalSec=60s", "--property=StartLimitBurst=4",
+		"--property=KillMode=mixed",
+		"--setenv=PATH"}
+	for _, key := range []string{"DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "TZ"} {
+		if _, ok := os.LookupEnv(key); ok {
+			args = append(args, "--setenv="+key)
+		}
+	}
+	args = append(args, daemonPath)
+	if output, err := exec.CommandContext(ctx, runner, args...).CombinedOutput(); err != nil {
+		if !hidden {
+			printWarn(fmt.Sprintf("User service unavailable (%s). Starting directly.", output))
+		}
+		return false
+	}
+	return true
 }
 
 func locateDaemonBinary() (string, error) {
